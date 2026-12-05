@@ -56,6 +56,10 @@ class DataObject:
     verbose : bool, default=True
         Print filenames during loading.
 
+    n_jobs : int, default=1
+        Number of parallel processes used to load the timeseries files. ``-1`` uses all CPUs.
+        See :meth:`load_commonspace_data_dict`.
+
     Attributes
     ----------
     brain_mask_file : pathlib.Path
@@ -82,7 +86,7 @@ class DataObject:
         The group ID attributed to each image ID, with keys corresponding to the image IDs.
     """
 
-    def __init__(self, brain_mask_file, timeseries_file_list=None, img_id_list=None, fname_split=None, censoring_file_list=None, verbose=True):
+    def __init__(self, brain_mask_file, timeseries_file_list=None, img_id_list=None, fname_split=None, censoring_file_list=None, verbose=True, n_jobs=1):
         # the brain mask file defines the voxel commonspace to load each volume
         self.brain_mask_file = Path(brain_mask_file)
 
@@ -92,12 +96,12 @@ class DataObject:
         self.volume_coords[volume_idx] = np.arange(volume_idx.sum())
 
         if timeseries_file_list:
-            self.load_commonspace_data_dict(timeseries_file_list, img_id_list=img_id_list, fname_split=fname_split, verbose=verbose)
+            self.load_commonspace_data_dict(timeseries_file_list, img_id_list=img_id_list, fname_split=fname_split, verbose=verbose, n_jobs=n_jobs)
 
         if censoring_file_list:
             self.load_censoring_mask(censoring_file_list)
 
-    def load_commonspace_data_dict(self, timeseries_file_list, img_id_list=None, fname_split=None, verbose=True):
+    def load_commonspace_data_dict(self, timeseries_file_list, img_id_list=None, fname_split=None, verbose=True, n_jobs=1):
         """Load a list of timeseries images into a dictionary of 2D arrays.
 
         The loaded timeseries are stored in the :attr:`timeseries_dict` attribute, and their
@@ -125,6 +129,12 @@ class DataObject:
         verbose : bool, default=True
             Print filenames during loading.
 
+        n_jobs : int, default=1
+            Number of parallel processes used to load the timeseries files (with joblib). ``-1``
+            uses all CPUs. With ``n_jobs=1``, files are loaded one at a time in the current
+            process. Each process holds the arrays it is loading, so peak memory grows with
+            ``n_jobs``.
+
         Returns
         -------
         self : object
@@ -142,22 +152,35 @@ class DataObject:
             if not len(img_id_list)==num_imgs:
                 raise ValueError("The input img_id_list does not have the same length as timeseries_file_list.")
 
-        for i in range(num_imgs):
-            file = Path(timeseries_file_list[i])
+        file_list = [Path(file) for file in timeseries_file_list]
+        for i, file in enumerate(file_list):
             if new_list:
-                img_id = pathlib.Path(file).name
+                img_id = file.name
                 if fname_split:
                     img_id = img_id.rsplit(fname_split)[0]
                 img_id_list.append(img_id)
             else:
                 img_id = img_id_list[i]
-            if img_id in list(timeseries_dict.keys()):
+            if img_id in img_id_list[:i]:
                 raise ValueError(f'Duplicate found for {img_id}')
-            if verbose:
-                print(file)
 
-            timeseries_dict[img_id] = self._load_img_to_masked_array(
-                file, data_type='continuous', resample_to_brain_mask=False)
+        if n_jobs == 1:
+            for img_id, file in zip(img_id_list, file_list):
+                if verbose:
+                    print(file)
+                timeseries_dict[img_id] = self._load_img_to_masked_array(
+                    file, data_type='continuous', resample_to_brain_mask=False)
+        else:
+            from joblib import Parallel, delayed
+            if verbose:
+                for file in file_list:
+                    print(file)
+            # call the module-level function, so the DataObject itself is not sent to each process
+            arrays = Parallel(n_jobs=n_jobs)(
+                delayed(load_img_to_masked_array)(file, self.brain_mask_file, data_type='continuous',
+                                                  resample_to_brain_mask=False)
+                for file in file_list)
+            timeseries_dict = dict(zip(img_id_list, arrays))
 
         self.img_id_list = img_id_list
         self.timeseries_dict = timeseries_dict
