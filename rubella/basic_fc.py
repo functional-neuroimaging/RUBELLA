@@ -161,11 +161,31 @@ def compute_global_connectivity(timeseries_dict, img_id_list, verbose=True):
     for img_id in img_id_list:
         if verbose:
             print(img_id)
-        cross_corr = np.corrcoef(timeseries_dict[img_id].T)
-        cross_corr[np.isnan(cross_corr)] = 0
-        GC_dict[img_id] = cross_corr.mean(axis=0)
-        del cross_corr
+        GC_dict[img_id] = _global_connectivity(timeseries_dict[img_id])
     return GC_dict
+
+
+def _global_connectivity(timeseries):
+    """Mean correlation of each voxel with all voxels (itself included), without
+    building the voxel-by-voxel correlation matrix.
+
+    With z the z-scored timeseries (time x voxels), corr(i, j) = z_i . z_j / T, so
+    mean_j corr(i, j) = z_i . mean_j(z_j) / T. This takes O(T * n_voxels) memory
+    instead of O(n_voxels^2).
+
+    Matches ``np.corrcoef(timeseries.T)`` with NaNs set to 0 followed by ``.mean(axis=0)``:
+    voxels with zero variance or non-finite values get NaN correlations there, so they
+    are zeroed here. They get a GC of 0, add 0 to the other voxels' means, and still count
+    in the denominator.
+    """
+    X = np.asarray(timeseries, dtype=np.float64)  # np.corrcoef also computes in float64
+    num_frames = X.shape[0]
+    X = X - X.mean(axis=0)
+    std = np.sqrt((X ** 2).mean(axis=0))
+    valid = np.isfinite(std) & (std > 0)
+    z = np.zeros_like(X)
+    z[:, valid] = X[:, valid] / std[valid]
+    return z.T @ z.mean(axis=1) / num_frames
 
 
 def compute_FC_matrix(timeseries_dict, brain_mask, img_id_list, parcellation, roi_ids=None, z_corr=False, parcellated=False):
