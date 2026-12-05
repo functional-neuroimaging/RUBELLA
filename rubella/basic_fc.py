@@ -7,7 +7,30 @@ import numpy as np
 from rabies.analysis_pkg.analysis_math import dual_regression
 from .utils import _vcorrcoef, _parse_parcellation, _read_sitk_image, load_img_to_masked_array
 
-def seed_based_FC(timeseries_dict, brain_mask, img_id_list, seed_roi, z_corr=False):
+def _apply_per_image(func, timeseries_dict, img_id_list, n_jobs=1, verbose=False, **kwargs):
+    """Return a dictionary with ``func(timeseries_dict[img_id], **kwargs)`` for each image ID,
+    run one image at a time if ``n_jobs=1``, or in ``n_jobs`` parallel processes with joblib.
+
+    ``func`` must be a module-level function, so that joblib can send it to other processes.
+    """
+    if n_jobs == 1:
+        output_dict = {}
+        for img_id in img_id_list:
+            if verbose:
+                print(img_id)
+            output_dict[img_id] = func(timeseries_dict[img_id], **kwargs)
+        return output_dict
+
+    from joblib import Parallel, delayed
+    if verbose:
+        for img_id in img_id_list:
+            print(img_id)
+    outputs = Parallel(n_jobs=n_jobs)(
+        delayed(func)(timeseries_dict[img_id], **kwargs) for img_id in img_id_list)
+    return dict(zip(img_id_list, outputs))
+
+
+def seed_based_FC(timeseries_dict, brain_mask, img_id_list, seed_roi, z_corr=False, n_jobs=1):
     """Compute seed-based connectivity for one input seed, for each image ID within a timeseries_dict.
 
     Parameters
@@ -32,6 +55,10 @@ def seed_based_FC(timeseries_dict, brain_mask, img_id_list, seed_roi, z_corr=Fal
     z_corr : bool, default=False
         Whether to output Fisher z transformed correlation values, instead of Pearson's r.
 
+    n_jobs : int, default=1
+        Number of parallel processes used to process the images (with joblib). ``-1`` uses all
+        CPUs. With ``n_jobs=1``, images are processed one at a time in the current process.
+
     Returns
     -------
     SBC_dict : dict
@@ -40,20 +67,23 @@ def seed_based_FC(timeseries_dict, brain_mask, img_id_list, seed_roi, z_corr=Fal
 
     seed_roi_arr = _parse_parcellation([seed_roi], brain_mask, roi_ids=None)[1]
 
-    SBC_dict = {}
-    for img_id in img_id_list:
-        timeseries = timeseries_dict[img_id]
-        # extract the voxel timeseries within the mask, and take the mean ROI timeseries
-        seed_timeseries = timeseries[:,seed_roi_arr].mean(axis=1)
-        seed_FC = _vcorrcoef(timeseries.T, seed_timeseries.reshape(1,-1)).flatten() # shape the output into a vector
-        seed_FC[np.isnan(seed_FC)] = 0
-        if z_corr:
-            seed_FC = np.arctanh(seed_FC)
-        SBC_dict[img_id] = seed_FC
-    return SBC_dict
-    
+    return _apply_per_image(_seed_based_FC, timeseries_dict, img_id_list, n_jobs,
+                            seed_roi_arr=seed_roi_arr, z_corr=z_corr)
 
-def compute_dual_regression(timeseries_dict, brain_mask, img_id_list, IC_maps, IC_idx=None, z_corr=False):
+
+def _seed_based_FC(timeseries, seed_roi_arr, z_corr):
+    """Seed-based connectivity map for one timeseries; see :func:`seed_based_FC`."""
+    # extract the voxel timeseries within the mask, and take the mean ROI timeseries
+    seed_timeseries = timeseries[:,seed_roi_arr].mean(axis=1)
+    seed_FC = _vcorrcoef(timeseries.T, seed_timeseries.reshape(1,-1)).flatten() # shape the output into a vector
+    seed_FC[np.isnan(seed_FC)] = 0
+    if z_corr:
+        seed_FC = np.arctanh(seed_FC)
+    return seed_FC
+
+
+
+def compute_dual_regression(timeseries_dict, brain_mask, img_id_list, IC_maps, IC_idx=None, z_corr=False, n_jobs=1):
     """Compute dual regression outputs for each image ID within a timeseries_dict.
 
     Parameters
@@ -83,6 +113,10 @@ def compute_dual_regression(timeseries_dict, brain_mask, img_id_list, IC_maps, I
         Whether to output Fisher z transformed correlation values for ``'DR_cross_corr'``.
         If False, the output is Pearson's r.
 
+    n_jobs : int, default=1
+        Number of parallel processes used to process the images (with joblib). ``-1`` uses all
+        CPUs. With ``n_jobs=1``, images are processed one at a time in the current process.
+
     Returns
     -------
     DR_dict : dict
@@ -111,27 +145,30 @@ def compute_dual_regression(timeseries_dict, brain_mask, img_id_list, IC_maps, I
     if not IC_idx:
         IC_idx = list(range(ICs_arr.shape[0])) # take all ICs
 
-    DR_dict = {}
-    for img_id in img_id_list:
-        DR_dict[img_id] = {}
-        timeseries = timeseries_dict[img_id]
-        DR = dual_regression(ICs_arr, timeseries)
-        DR_maps = DR['C']*DR['S']
-        DR_dict[img_id]['DR_maps']=DR_maps[:,IC_idx]
-        DR_dict[img_id]['DR_amp']=DR['S'][IC_idx]
-        DR_dict[img_id]['DR_time']=DR['W'][:,IC_idx]
-        DR_corr = np.corrcoef(DR['W'][:,IC_idx].T)
-        if z_corr:
-            DR_corr = np.arctanh(DR_corr)
-        if len(IC_idx)>1: # it raises an error is array is 1 row
-            np.fill_diagonal(DR_corr, np.nan)
-        else:
-            DR_corr = np.nan
-        DR_dict[img_id]['DR_cross_corr']=DR_corr
-    return DR_dict
+    return _apply_per_image(_dual_regression, timeseries_dict, img_id_list, n_jobs,
+                            ICs_arr=ICs_arr, IC_idx=IC_idx, z_corr=z_corr)
 
 
-def compute_global_connectivity(timeseries_dict, img_id_list, verbose=True):
+def _dual_regression(timeseries, ICs_arr, IC_idx, z_corr):
+    """Dual regression outputs for one timeseries; see :func:`compute_dual_regression`."""
+    DR_outputs = {}
+    DR = dual_regression(ICs_arr, timeseries)
+    DR_maps = DR['C']*DR['S']
+    DR_outputs['DR_maps']=DR_maps[:,IC_idx]
+    DR_outputs['DR_amp']=DR['S'][IC_idx]
+    DR_outputs['DR_time']=DR['W'][:,IC_idx]
+    DR_corr = np.corrcoef(DR['W'][:,IC_idx].T)
+    if z_corr:
+        DR_corr = np.arctanh(DR_corr)
+    if len(IC_idx)>1: # it raises an error is array is 1 row
+        np.fill_diagonal(DR_corr, np.nan)
+    else:
+        DR_corr = np.nan
+    DR_outputs['DR_cross_corr']=DR_corr
+    return DR_outputs
+
+
+def compute_global_connectivity(timeseries_dict, img_id_list, verbose=True, n_jobs=1):
     """Compute global connectivity for each image ID within a timeseries_dict.
 
     Global connectivity is defined as the mean correlation of each voxel
@@ -149,6 +186,11 @@ def compute_global_connectivity(timeseries_dict, img_id_list, verbose=True):
 
     verbose : bool, default=True
         Whether to print the image ID for each iteration, which can be useful to track progress.
+        With ``n_jobs`` > 1, all image IDs are printed when processing starts.
+
+    n_jobs : int, default=1
+        Number of parallel processes used to process the images (with joblib). ``-1`` uses all
+        CPUs. With ``n_jobs=1``, images are processed one at a time in the current process.
 
     Returns
     -------
@@ -157,15 +199,31 @@ def compute_global_connectivity(timeseries_dict, img_id_list, verbose=True):
         connectivity map.
     """
 
-    GC_dict = {}
-    for img_id in img_id_list:
-        if verbose:
-            print(img_id)
-        cross_corr = np.corrcoef(timeseries_dict[img_id].T)
-        cross_corr[np.isnan(cross_corr)] = 0
-        GC_dict[img_id] = cross_corr.mean(axis=0)
-        del cross_corr
-    return GC_dict
+    return _apply_per_image(_global_connectivity, timeseries_dict, img_id_list, n_jobs,
+                            verbose=verbose)
+
+
+def _global_connectivity(timeseries):
+    """Mean correlation of each voxel with all voxels (itself included), without
+    building the voxel-by-voxel correlation matrix.
+
+    With z the z-scored timeseries (time x voxels), corr(i, j) = z_i . z_j / T, so
+    mean_j corr(i, j) = z_i . mean_j(z_j) / T. This takes O(T * n_voxels) memory
+    instead of O(n_voxels^2).
+
+    Matches ``np.corrcoef(timeseries.T)`` with NaNs set to 0 followed by ``.mean(axis=0)``:
+    voxels with zero variance or non-finite values get NaN correlations there, so they
+    are zeroed here. They get a GC of 0, add 0 to the other voxels' means, and still count
+    in the denominator.
+    """
+    X = np.asarray(timeseries, dtype=np.float64)  # np.corrcoef also computes in float64
+    num_frames = X.shape[0]
+    X = X - X.mean(axis=0)
+    std = np.sqrt((X ** 2).mean(axis=0))
+    valid = np.isfinite(std) & (std > 0)
+    z = np.zeros_like(X)
+    z[:, valid] = X[:, valid] / std[valid]
+    return z.T @ z.mean(axis=1) / num_frames
 
 
 def compute_FC_matrix(timeseries_dict, brain_mask, img_id_list, parcellation, roi_ids=None, z_corr=False, parcellated=False):
